@@ -90,6 +90,58 @@ function normalizePrefix(rawPrefix) {
 }
 
 /**
+ * Checks via lightweight `HEAD` whether an immutable versioned object already exists on OSS
+ * with the exact expected byte length (skips redundant re-uploads during single-plugin hot updates!).
+ */
+async function ossObjectMatchesSize({
+  accessKeyId,
+  accessKeySecret,
+  securityToken,
+  bucket,
+  endpoint,
+  objectKey,
+  expectedBytes,
+}) {
+  const cleanKey = objectKey.replace(/^\/+/, "");
+  const encodedKey = cleanKey
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  const url = `https://${bucket}.${endpoint}/${encodedKey}`;
+  const date = new Date().toUTCString();
+  const ossHeaders = {};
+  if (securityToken) {
+    ossHeaders["x-oss-security-token"] = securityToken;
+  }
+  const canonicalOssHeaders = Object.keys(ossHeaders)
+    .sort()
+    .map((k) => `${k}:${ossHeaders[k].trim()}\n`)
+    .join("");
+  const canonicalResource = `/${bucket}/${cleanKey}`;
+  const stringToSign = ["HEAD", "", "", date, `${canonicalOssHeaders}${canonicalResource}`].join("\n");
+  const signature = crypto
+    .createHmac("sha1", accessKeySecret)
+    .update(stringToSign, "utf8")
+    .digest("base64");
+
+  try {
+    const resp = await fetch(url, {
+      method: "HEAD",
+      headers: {
+        Date: date,
+        Authorization: `OSS ${accessKeyId}:${signature}`,
+        ...ossHeaders,
+      },
+    });
+    if (!resp.ok) return false;
+    const cl = Number(resp.headers.get("content-length") || "-1");
+    return cl === expectedBytes;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Signs an Aliyun OSS REST API request (V1 HMAC-SHA1) and executes PUT Object.
  */
 async function ossPutObject({
@@ -450,12 +502,22 @@ async function main() {
 
     const ossBase = { accessKeyId, accessKeySecret, securityToken, bucket, endpoint, dryRun };
 
-    // Step 1: Upload all immutable release binaries FIRST so manifest never points to missing files
+    // Step 1: Upload immutable release binaries FIRST so manifest never points to missing files
+    // (skipping binaries already present on OSS with matching byte size for fast single-plugin sync!)
     for (const file of filesToUpload) {
+      const objectKey = `${prefix}${tag}/${file.name}`;
+      const sizeBytes = fs.statSync(file.localPath).size;
+      if (
+        !dryRun &&
+        (await ossObjectMatchesSize({ ...ossBase, objectKey, expectedBytes: sizeBytes }))
+      ) {
+        console.log(`[OSS] Skipped unchanged ${objectKey} (${(sizeBytes / (1024 * 1024)).toFixed(2)} MB)`);
+        continue;
+      }
       const buf = fs.readFileSync(file.localPath);
       await ossPutObject({
         ...ossBase,
-        objectKey: `${prefix}${tag}/${file.name}`,
+        objectKey,
         bodyBuffer: buf,
         contentType: contentTypeFor(file.name),
         cacheControl: "public, max-age=31536000, immutable",
