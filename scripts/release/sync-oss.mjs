@@ -197,15 +197,54 @@ async function fetchJson(url, token) {
   return resp.json();
 }
 
-async function downloadFile(url, destPath, token) {
-  const headers = { "User-Agent": "BeeX-DeskNest-OSS-Sync/1.0" };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const resp = await fetch(url, { headers, redirect: "follow" });
-  if (!resp.ok) {
-    throw new Error(`Failed downloading ${url}: HTTP ${resp.status}`);
+/**
+ * Downloads a GitHub Release asset reliably for BOTH public and private repositories.
+ * For private repos, `browser_download_url` returns 404 even with a Bearer token — we MUST request
+ * the asset API URL (`asset.url`) with `Accept: application/octet-stream`, then follow the 302
+ * signed storage redirect WITHOUT forwarding the GitHub Authorization header.
+ */
+async function downloadReleaseAsset(asset, destPath, token) {
+  if (token && asset.url) {
+    const apiResp = await fetch(asset.url, {
+      headers: {
+        "User-Agent": "BeeX-DeskNest-OSS-Sync/1.0",
+        Accept: "application/octet-stream",
+        Authorization: `Bearer ${token}`,
+      },
+      redirect: "manual",
+    });
+
+    if (apiResp.status >= 300 && apiResp.status < 400) {
+      const location = apiResp.headers.get("location");
+      if (!location) {
+        throw new Error(`Missing redirect location for ${asset.name}`);
+      }
+      const cdnResp = await fetch(location, {
+        headers: { "User-Agent": "BeeX-DeskNest-OSS-Sync/1.0" },
+        redirect: "follow",
+      });
+      if (!cdnResp.ok) {
+        throw new Error(`Failed downloading redirected asset ${asset.name}: HTTP ${cdnResp.status}`);
+      }
+      fs.writeFileSync(destPath, Buffer.from(await cdnResp.arrayBuffer()));
+      return;
+    }
+
+    if (!apiResp.ok) {
+      throw new Error(`Failed downloading asset ${asset.name} via API: HTTP ${apiResp.status}`);
+    }
+    fs.writeFileSync(destPath, Buffer.from(await apiResp.arrayBuffer()));
+    return;
   }
-  const ab = await resp.arrayBuffer();
-  fs.writeFileSync(destPath, Buffer.from(ab));
+
+  const resp = await fetch(asset.browser_download_url, {
+    headers: { "User-Agent": "BeeX-DeskNest-OSS-Sync/1.0" },
+    redirect: "follow",
+  });
+  if (!resp.ok) {
+    throw new Error(`Failed downloading ${asset.browser_download_url}: HTTP ${resp.status}`);
+  }
+  fs.writeFileSync(destPath, Buffer.from(await resp.arrayBuffer()));
 }
 
 async function stageFromGitHubRelease(repo, tag, stageDir, githubToken) {
@@ -224,7 +263,7 @@ async function stageFromGitHubRelease(repo, tag, stageDir, githubToken) {
   }
 
   const manifestPath = path.join(stageDir, "release-manifest.json");
-  await downloadFile(manifestAsset.browser_download_url, manifestPath, githubToken);
+  await downloadReleaseAsset(manifestAsset, manifestPath, githubToken);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 
   // Enrich manifest with authoritative GitHub Release metadata for OSS-only fallback clients
@@ -248,7 +287,7 @@ async function stageFromGitHubRelease(repo, tag, stageDir, githubToken) {
     }
     const localPath = path.join(stageDir, asset.name);
     console.log(`[GitHub] Downloading asset ${asset.name}...`);
-    await downloadFile(asset.browser_download_url, localPath, githubToken);
+    await downloadReleaseAsset(asset, localPath, githubToken);
 
     // Verify integrity against release-manifest.json before pushing to OSS
     const actualSha = sha256File(localPath);
