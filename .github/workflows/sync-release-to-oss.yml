@@ -1,0 +1,97 @@
+name: Sync GitHub Release to Aliyun OSS
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (e.g. v5.0.0-preview.4)"
+        required: true
+        type: string
+      repository:
+        description: "GitHub repository hosting the Release"
+        required: false
+        default: "beex-labs/BeeX-DeskNest"
+        type: string
+      update_latest:
+        description: "Update latest(-preview).json channel pointers"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "Validate & sign without uploading to OSS"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-oss-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  sync-to-aliyun-oss:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve target repository and tag
+        id: target
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            echo "repo=${{ github.repository }}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
+            echo "update_latest=true" >> "$GITHUB_OUTPUT"
+            echo "dry_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "repo=${{ inputs.repository || github.repository }}" >> "$GITHUB_OUTPUT"
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "update_latest=${{ inputs.update_latest }}" >> "$GITHUB_OUTPUT"
+            echo "dry_run=${{ inputs.dry_run }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Sign manifest with Ed25519 and sync release assets to Aliyun OSS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALIYUN_OSS_ACCESS_KEY_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          ALIYUN_OSS_ACCESS_KEY_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          ALIYUN_OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET || 'desknest' }}
+          ALIYUN_OSS_ENDPOINT: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
+          ALIYUN_OSS_PREFIX: ${{ vars.ALIYUN_OSS_PREFIX || '' }}
+          BEEX_MANIFEST_SIGNING_PRIVATE_KEY: ${{ secrets.BEEX_MANIFEST_SIGNING_PRIVATE_KEY }}
+        run: |
+          ARGS=(
+            "--github-repo" "${{ steps.target.outputs.repo }}"
+            "--tag" "${{ steps.target.outputs.tag }}"
+            "--require-sign"
+            "--out-manifest-dir" "/tmp/beex-signed-manifest"
+          )
+          if [ "${{ steps.target.outputs.update_latest }}" != "true" ]; then
+            ARGS+=("--no-latest")
+          fi
+          if [ "${{ steps.target.outputs.dry_run }}" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+          node scripts/release/sync-oss.mjs "${ARGS[@]}"
+
+      - name: Attach release-manifest.json.sig back to GitHub Release
+        if: ${{ steps.target.outputs.dry_run != 'true' && steps.target.outputs.repo == github.repository }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f /tmp/beex-signed-manifest/release-manifest.json.sig ]; then
+            gh release upload "${{ steps.target.outputs.tag }}" \
+              /tmp/beex-signed-manifest/release-manifest.json.sig \
+              --repo "${{ steps.target.outputs.repo }}" \
+              --clobber
+          fi
